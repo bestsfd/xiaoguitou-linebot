@@ -1,125 +1,249 @@
+"""LINE 揪團訂飲料：無資料庫的輕量中繼服務。
+
+LINE -> POST /callback（驗簽、去重）-> 背景轉發給 Grok Bot Webhook（Stripe-style 簽章）。
+本服務不會呼叫 LINE 的 reply / push API，不會主動對外發任何 LINE 訊息。
+
+環境變數：
+  LINE_CHANNEL_SECRET        LINE 驗簽用
+  LINE_CHANNEL_ACCESS_TOKEN  查 displayName 用
+  GROK_WEBHOOK_URL           Grok Bot Webhook Routine 網址
+  RELAY_SIGNING_SECRET       轉發簽章密鑰（與 Grok Bot routine 的 sender secret 相同）
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import os
-from contextlib import asynccontextmanager
+import threading
+import time
+from collections import OrderedDict
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from linebot.v3 import WebhookParser
-from linebot.v3.exceptions import InvalidSignatureError
-from linebot.v3.webhooks import MessageEvent, PostbackEvent, TextMessageContent
+import httpx
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 
-from . import line_api
-from .camp.logic import Ctx, expand_command
-from .camp.store import Store, ensure_schema
-from . import chatlog
-from .camp.ui import cards_for_command, handle_postback, quick_for_names
-from .commands import dispatch
-from .inbound import is_secret_request, prepare_message, redact, REFUSAL
-from .llm import answer as llm_answer, probe as llm_probe
+log = logging.getLogger("drink_relay")
 
-log = logging.getLogger("bot")
+LINE_API = "https://api.line.me"
+PROFILE_TIMEOUT = 5.0
+FORWARD_TIMEOUT = 15.0
+FORWARD_RETRIES = 3
+DEDUPE_MAX = 5000
 
-
-@asynccontextmanager
-async def lifespan(_app):
-    kind = ensure_schema()
-    log.warning("database ready backend=%s", kind)
-    yield
+app = FastAPI(title="drink-order relay", docs_url=None, redoc_url=None, openapi_url=None)
 
 
-app = FastAPI(lifespan=lifespan)
+# ---------------------------------------------------------------- 去重（記憶體 LRU）
+class LRUDeduper:
+    def __init__(self, maxsize: int = DEDUPE_MAX) -> None:
+        self.maxsize = maxsize
+        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def seen_before(self, key: str | None) -> bool:
+        """第一次看到回 False 並記下；之後再看到回 True。key 為空時不去重。"""
+        if not key:
+            return False
+        with self._lock:
+            if key in self._seen:
+                self._seen.move_to_end(key)
+                return True
+            self._seen[key] = None
+            if len(self._seen) > self.maxsize:
+                self._seen.popitem(last=False)
+            return False
+
+    def forget(self, key: str | None) -> None:
+        if not key:
+            return
+        with self._lock:
+            self._seen.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._seen.clear()
 
 
-def get_parser():
-    secret = os.environ.get("LINE_CHANNEL_SECRET")
-    if not secret:
-        raise HTTPException(500, "LINE_CHANNEL_SECRET not set")
-    return WebhookParser(secret)
+deduper = LRUDeduper()
+
+# 背景轉發失敗時保留事件，等 LINE 重送或之後人工補送
+_pending: dict[str, dict[str, Any]] = {}
 
 
-def chat_id_of(src):
-    return getattr(src, "group_id", None) or getattr(src, "room_id", None) or src.user_id
+# ---------------------------------------------------------------- 簽章
+def verify_line_signature(body: bytes, signature: str, secret: str) -> bool:
+    if not signature or not secret:
+        return False
+    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).digest()
+    expected = base64.b64encode(digest).decode("ascii")
+    return hmac.compare_digest(expected, signature)
 
 
-def make_ctx(source):
-    uid = getattr(source, "user_id", "") or ""
-    ctx = Ctx(chat_id=chat_id_of(source), user_id=uid,
-              name_fn=lambda u: line_api.display_name(source, u), store=Store())
-    return uid, ctx
+def make_drink_signature(body: bytes, secret: str, timestamp: int | None = None) -> str:
+    """Stripe-style: t=<unix_seconds>,v1=<hex HMAC-SHA256("{t}.{raw_body}")>"""
+    t = int(time.time()) if timestamp is None else int(timestamp)
+    signed = str(t).encode("ascii") + b"." + body
+    v1 = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return f"t={t},v1={v1}"
 
 
-def build_reply(text, source, mentionees=None, destination=None):
-    command, mentioned = prepare_message(text, mentionees, destination)
-    command = expand_command(command)
-    one_to_one = getattr(source, "type", None) == "user"
-    log.warning("inbound type=message source=%s mentioned=%s raw=%s cmd=%s",
-                getattr(source, "type", ""), mentioned,
-                redact(text or "")[:200], redact(command)[:200])
-    if is_secret_request(text) or is_secret_request(command):
-        return REFUSAL, [], None
-    uid, ctx = make_ctx(source)
-    out = dispatch(command, uid, ctx)
-    quick = None
-    cards = []
-    if out is None and not (mentioned or one_to_one):
-        if command:
-            chatlog.add(ctx.chat_id, "user", "群友：" + redact(command)[:500])
-        return None, [], None
-    if out is None:
-        chatlog.add(ctx.chat_id, "user", f"{ctx.name()}：{redact(command)[:500]}")
-        out, names = llm_answer(ctx.chat_id, one_to_one=one_to_one and not mentioned)
-        quick = quick_for_names(names)
+def verify_drink_signature(body: bytes, header: str, secret: str, tolerance: int = 300,
+                           now: int | None = None) -> bool:
+    """供驗證端參考：檢查格式、HMAC 與時間容差。"""
+    try:
+        parts = dict(p.split("=", 1) for p in header.split(","))
+        t = int(parts["t"])
+        v1 = parts["v1"]
+    except Exception:
+        return False
+    expected = make_drink_signature(body, secret, t).split("v1=", 1)[1]
+    if not hmac.compare_digest(expected, v1):
+        return False
+    current = int(time.time()) if now is None else now
+    return abs(current - t) <= tolerance
+
+
+# ---------------------------------------------------------------- LINE Profile
+def _fallback_name(user_id: str | None) -> str:
+    return (user_id or "")[-6:] or "unknown"
+
+
+async def fetch_display_name(source: dict[str, Any], client: httpx.AsyncClient | None = None) -> str:
+    user_id = source.get("userId")
+    stype = source.get("type")
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
+    if not user_id or not token:
+        return _fallback_name(user_id)
+    if stype == "group" and source.get("groupId"):
+        url = f"{LINE_API}/v2/bot/group/{source['groupId']}/member/{user_id}"
+    elif stype == "room" and source.get("roomId"):
+        url = f"{LINE_API}/v2/bot/room/{source['roomId']}/member/{user_id}"
     else:
-        chatlog.add(ctx.chat_id, "user", f"{ctx.name()}：{redact(command)[:500]}")
-        cards = cards_for_command(command, ctx, out)
-    chatlog.add(ctx.chat_id, "assistant", redact(out)[:1000])
-    return out, cards, quick
+        url = f"{LINE_API}/v2/bot/profile/{user_id}"
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=PROFILE_TIMEOUT)
+    try:
+        r = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+        if r.status_code == 200:
+            name = (r.json() or {}).get("displayName")
+            if name:
+                return str(name)
+        log.warning("profile lookup failed status=%s", r.status_code)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("profile lookup error: %s", type(exc).__name__)
+    finally:
+        if own:
+            await client.aclose()
+    return _fallback_name(user_id)
 
 
+# ---------------------------------------------------------------- 轉發
+def build_payload(event: dict[str, Any], display_name: str) -> dict[str, Any]:
+    src = event.get("source") or {}
+    msg = event.get("message") or {}
+    return {
+        "type": "line_text",
+        "webhook_event_id": event.get("webhookEventId"),
+        "timestamp": event.get("timestamp"),
+        "is_redelivery": bool((event.get("deliveryContext") or {}).get("isRedelivery")),
+        "source_type": src.get("type"),
+        "group_id": src.get("groupId"),
+        "room_id": src.get("roomId"),
+        "user_id": src.get("userId"),
+        "display_name": display_name,
+        "message_id": msg.get("id"),
+        "text": msg.get("text", ""),
+        "reply_token": event.get("replyToken"),
+    }
+
+
+async def forward_event(event: dict[str, Any], client: httpx.AsyncClient | None = None) -> bool:
+    event_id = event.get("webhookEventId")
+    url = os.environ.get("GROK_WEBHOOK_URL", "")
+    secret = os.environ.get("RELAY_SIGNING_SECRET", "")
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=FORWARD_TIMEOUT)
+    try:
+        name = await fetch_display_name(event.get("source") or {}, client)
+        payload = build_payload(event, name)
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if not url or not secret:
+            log.error("GROK_WEBHOOK_URL or RELAY_SIGNING_SECRET not set; event %s kept pending", event_id)
+            if event_id:
+                _pending[event_id] = event
+                deduper.forget(event_id)
+            return False
+        for attempt in range(1, FORWARD_RETRIES + 1):
+            try:
+                r = await client.post(
+                    url,
+                    content=body,
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "X-Drink-Signature": make_drink_signature(body, secret),
+                    },
+                )
+                if 200 <= r.status_code < 300:
+                    if event_id:
+                        _pending.pop(event_id, None)
+                    log.info("forwarded event %s status=%s", event_id, r.status_code)
+                    return True
+                log.warning("forward attempt %s event %s status=%s", attempt, event_id, r.status_code)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("forward attempt %s event %s error=%s", attempt, event_id, type(exc).__name__)
+            if attempt < FORWARD_RETRIES:
+                await asyncio.sleep(2 ** (attempt - 1))
+        # 全部失敗：保留並允許 LINE 重送時再處理
+        if event_id:
+            _pending[event_id] = event
+            deduper.forget(event_id)
+        return False
+    finally:
+        if own:
+            await client.aclose()
+
+
+# ---------------------------------------------------------------- 路由
 @app.get("/")
-def health():
-    return {"status": "ok"}
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {"status": "ok", "service": "drink-order-relay", "pending": len(_pending)}
 
 
-@app.get("/health/llm")
-def health_llm():
-    return llm_probe()
+def _is_text_message(ev: Any) -> bool:
+    return (
+        isinstance(ev, dict)
+        and ev.get("type") == "message"
+        and isinstance(ev.get("message"), dict)
+        and ev["message"].get("type") == "text"
+    )
 
 
 @app.post("/callback")
-async def callback(request: Request):
-    signature = request.headers.get("X-Line-Signature", "")
-    body = (await request.body()).decode()
-    try:
-        parsed = get_parser().parse(body, signature, as_payload=True)
-    except InvalidSignatureError:
+async def callback(request: Request, background: BackgroundTasks):
+    body = await request.body()
+    secret = os.environ.get("LINE_CHANNEL_SECRET", "")
+    if not secret:
+        raise HTTPException(500, "LINE_CHANNEL_SECRET not set")
+    if not verify_line_signature(body, request.headers.get("X-Line-Signature", ""), secret):
         raise HTTPException(400, "Invalid signature")
-    destination = getattr(parsed, "destination", None)
-    for ev in parsed.events:
-        try:
-            _handle_event(ev, destination)
-        except Exception as exc:
-            log.warning("event failed type=%s err=%s", getattr(ev, "type", "?"),
-                        redact(line_api._describe(exc))[:400])
-    return "OK"
-
-
-def _handle_event(ev, destination):
-    if isinstance(ev, MessageEvent) and isinstance(ev.message, TextMessageContent):
-        mention = getattr(ev.message, "mention", None)
-        mentionees = list(getattr(mention, "mentionees", None) or [])
-        out, cards, quick = build_reply(ev.message.text, ev.source, mentionees, destination)
-        if out:
-            line_api.reply(ev.reply_token, out, extra=cards or None, quick=quick)
-        return
-    if isinstance(ev, PostbackEvent):
-        data = ev.postback.data
-        log.warning("inbound type=postback source=%s data=%s",
-                    getattr(ev.source, "type", ""), redact(data)[:200])
-        _uid, ctx = make_ctx(ev.source)
-        params = getattr(ev.postback, "params", None) or {}
-        text, cards = handle_postback(data, params, ctx)
-        if text or cards:
-            line_api.reply(ev.reply_token, text or "", extra=cards or None)
-        return
-    log.warning("inbound type=%s source=%s", getattr(ev, "type", "?"),
-                getattr(getattr(ev, "source", None), "type", ""))
+    try:
+        data = json.loads(body.decode("utf-8") or "{}")
+    except Exception:
+        raise HTTPException(400, "Invalid JSON")
+    events = data.get("events") if isinstance(data, dict) else None
+    if not events:  # LINE Webhook Verify 測試請求
+        return "OK"
+    accepted = 0
+    for ev in events:
+        if not _is_text_message(ev):
+            continue
+        if deduper.seen_before(ev.get("webhookEventId")):
+            continue
+        background.add_task(forward_event, ev)
+        accepted += 1
+    return {"status": "ok", "accepted": accepted}
